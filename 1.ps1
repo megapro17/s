@@ -44,7 +44,7 @@ function Test-SshFirewallRule([object]$Rule) {
     if ([string]$Rule.Action -ne 'Allow') { return $false }
     if ([string]$Rule.Profile -ne 'Any') { return $false }
 
-    $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $Rule -ErrorAction SilentlyContinue
+    $portFilter = @($Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue) | Select-Object -First 1
     if (-not $portFilter) { return $false }
     if ([string]$portFilter.Protocol -ne 'TCP') { return $false }
     $ports = @($portFilter.LocalPort)
@@ -68,9 +68,12 @@ function Ensure-SshFirewallRule {
         $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if ($existing) {
             Set-NetFirewallRule -Name $ruleName -Enabled True -Direction Inbound -Action Allow -Profile Any -ErrorAction Stop | Out-Null
-            $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $existing -ErrorAction SilentlyContinue
+            $portFilter = @($existing | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue) | Select-Object -First 1
             if ($portFilter) {
-                Set-NetFirewallPortFilter -AssociatedNetFirewallRule $existing -Protocol TCP -LocalPort 22 -ErrorAction Stop | Out-Null
+                $ports = @($portFilter.LocalPort)
+                if ((([string]$portFilter.Protocol) -ne 'TCP') -or (($ports -notcontains '22') -and ($ports -notcontains 'Any'))) {
+                    $portFilter | Set-NetFirewallPortFilter -Protocol TCP -LocalPort 22 -ErrorAction Stop | Out-Null
+                }
             }
             Write-Host "Updated firewall rule: $ruleName (TCP 22, Any profile)"
         } else {
