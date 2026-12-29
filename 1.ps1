@@ -94,88 +94,125 @@ try {
     Set-KeysAcl -Path $userKeys -GrantSids @($meSid, 'S-1-5-18') -Owner ''
     Write-Host "Fixed ACL: $userKeys"
 
-    $sshdConfig = Join-Path $sshProgramData 'sshd_config'
-    if (-not (Test-Path -LiteralPath $sshdConfig)) {
-        throw "sshd_config not found: $sshdConfig"
-    }
-
-    # OpenSSH uses the first value of each keyword, so replace all active copies
-    # globally and prepend one canonical key-only block.
-    $managedPattern = '^\s*(PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|AuthenticationMethods)\b'
-    $desired = @(
-        'PubkeyAuthentication yes',
-        'PasswordAuthentication no',
-        'KbdInteractiveAuthentication no',
-        'AuthenticationMethods publickey'
-    )
-
-    $oldText = [IO.File]::ReadAllText($sshdConfig)
-    $kept = New-Object System.Collections.Generic.List[string]
-    foreach ($line in ($oldText -split "`r?`n")) {
-        if ($line -match $managedPattern) { continue }
-        $kept.Add($line)
-    }
-    $newLines = @($desired) + $kept.ToArray()
-    $newText = $newLines -join "`r`n"
-    if (-not $newText.EndsWith("`r`n")) { $newText += "`r`n" }
-
-    $configChanged = $false
-    if ($newText -cne $oldText) {
-        Copy-Item -LiteralPath $sshdConfig -Destination ($sshdConfig + '.bak') -Force
-        [IO.File]::WriteAllText($sshdConfig, $newText, (New-Object System.Text.UTF8Encoding($false)))
-        $configChanged = $true
-        Write-Host "Updated config: $sshdConfig"
-    } else {
-        Write-Host "Config up to date: $sshdConfig"
-    }
-
-    $service = Get-Service -Name sshd -ErrorAction Stop
+    $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
     $svcInfo = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
     $sshdExe = $null
     if ($svcInfo -and $svcInfo.PathName) {
         if ($svcInfo.PathName -match '^\s*"([^"]+)"') { $sshdExe = $Matches[1] }
         elseif ($svcInfo.PathName -match '^\s*(\S+)') { $sshdExe = $Matches[1] }
     }
-    if ($sshdExe -and (Test-Path -LiteralPath $sshdExe)) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & $sshdExe -t
-        $testExit = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
-        if ($testExit -ne 0) {
-            [IO.File]::WriteAllText($sshdConfig, $oldText, (New-Object System.Text.UTF8Encoding($false)))
-            $configChanged = $false
-            throw 'sshd -t failed; restored previous sshd_config.'
+    if (-not $sshdExe) {
+        foreach ($exeCandidate in @(
+            (Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'),
+            (Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe')
+        )) {
+            if (Test-Path -LiteralPath $exeCandidate -PathType Leaf) { $sshdExe = $exeCandidate; break }
         }
     }
 
-    try {
-        if ($configChanged) {
-            if ($service.Status -eq 'Running') {
-                Restart-Service -Name sshd -Force -ErrorAction Stop
-            } else {
-                Start-Service -Name sshd -ErrorAction Stop
+    $configCandidates = New-Object System.Collections.Generic.List[string]
+    $configCandidates.Add((Join-Path $sshProgramData 'sshd_config'))
+    if ($svcInfo -and $svcInfo.PathName) {
+        if ($svcInfo.PathName -match '-f\s+"([^"]+)"') { $configCandidates.Add($Matches[1]) }
+        elseif ($svcInfo.PathName -match '-f\s+(\S+)') { $configCandidates.Add($Matches[1]) }
+    }
+    if ($sshdExe) {
+        $exeDir = Split-Path -Parent $sshdExe
+        if ($exeDir) { $configCandidates.Add((Join-Path $exeDir 'sshd_config')) }
+    }
+    $configCandidates.Add((Join-Path $env:ProgramFiles 'OpenSSH\sshd_config'))
+    if ($env:ProgramW6432) {
+        $configCandidates.Add((Join-Path $env:ProgramW6432 'OpenSSH\sshd_config'))
+    }
+    $configCandidates.Add((Join-Path $env:SystemRoot 'System32\OpenSSH\sshd_config'))
+
+    $sshdConfig = $null
+    foreach ($candidate in $configCandidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $sshdConfig = $candidate
+            break
+        }
+    }
+
+    if (-not $sshdConfig) {
+        Write-Warning 'sshd_config not found (OpenSSH Server may not be installed). Keys are installed; password-login settings were not changed.'
+        Write-Host 'DONE: keys installed (sshd_config not found).'
+    } else {
+        # OpenSSH uses the first value of each keyword, so replace all active copies
+        # globally and prepend one canonical key-only block.
+        $managedPattern = '^\s*(PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|AuthenticationMethods)\b'
+        $desired = @(
+            'PubkeyAuthentication yes',
+            'PasswordAuthentication no',
+            'KbdInteractiveAuthentication no',
+            'AuthenticationMethods publickey'
+        )
+
+        $oldText = [IO.File]::ReadAllText($sshdConfig)
+        $kept = New-Object System.Collections.Generic.List[string]
+        foreach ($line in ($oldText -split "`r?`n")) {
+            if ($line -match $managedPattern) { continue }
+            $kept.Add($line)
+        }
+        $newLines = @($desired) + $kept.ToArray()
+        $newText = $newLines -join "`r`n"
+        if (-not $newText.EndsWith("`r`n")) { $newText += "`r`n" }
+
+        $configChanged = $false
+        if ($newText -cne $oldText) {
+            Copy-Item -LiteralPath $sshdConfig -Destination ($sshdConfig + '.bak') -Force
+            [IO.File]::WriteAllText($sshdConfig, $newText, (New-Object System.Text.UTF8Encoding($false)))
+            $configChanged = $true
+            Write-Host "Updated config: $sshdConfig"
+        } else {
+            Write-Host "Config up to date: $sshdConfig"
+        }
+
+        if ($configChanged -and $sshdExe -and (Test-Path -LiteralPath $sshdExe)) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & $sshdExe -t -f $sshdConfig
+            $testExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($testExit -ne 0) {
+                [IO.File]::WriteAllText($sshdConfig, $oldText, (New-Object System.Text.UTF8Encoding($false)))
+                $configChanged = $false
+                throw 'sshd -t failed; restored previous sshd_config.'
             }
-            Write-Host 'Restarted sshd.'
-        } elseif ($service.Status -ne 'Running') {
-            Start-Service -Name sshd -ErrorAction Stop
-            Write-Host 'Started sshd.'
         }
-    } catch {
-        if ($configChanged) {
-            [IO.File]::WriteAllText($sshdConfig, $oldText, (New-Object System.Text.UTF8Encoding($false)))
-            try { Start-Service -Name sshd -ErrorAction Stop } catch {}
+
+        if ($service) {
+            try {
+                if ($configChanged) {
+                    if ($service.Status -eq 'Running') {
+                        Restart-Service -Name sshd -Force -ErrorAction Stop
+                    } else {
+                        Start-Service -Name sshd -ErrorAction Stop
+                    }
+                    Write-Host 'Restarted sshd.'
+                } elseif ($service.Status -ne 'Running') {
+                    Start-Service -Name sshd -ErrorAction Stop
+                    Write-Host 'Started sshd.'
+                }
+            } catch {
+                if ($configChanged) {
+                    [IO.File]::WriteAllText($sshdConfig, $oldText, (New-Object System.Text.UTF8Encoding($false)))
+                    try { Start-Service -Name sshd -ErrorAction Stop } catch {}
+                }
+                throw
+            }
+
+            $service = Get-Service -Name sshd
+            if ($service.StartType -ne 'Automatic') {
+                Set-Service -Name sshd -StartupType Automatic
+                Write-Host 'sshd startup type set to Automatic.'
+            }
+            Write-Host 'DONE: keys installed, password login disabled.'
+        } else {
+            Write-Warning "sshd service not found; config updated at $sshdConfig and will apply when OpenSSH Server is started."
+            Write-Host 'DONE: keys installed (sshd service not found).'
         }
-        throw
     }
-
-    $service = Get-Service -Name sshd
-    if ($service.StartType -ne 'Automatic') {
-        Set-Service -Name sshd -StartupType Automatic
-        Write-Host 'sshd startup type set to Automatic.'
-    }
-
-    Write-Host 'DONE: keys installed, password login disabled.'
 } catch {
     Write-Host ("ERROR: " + $_.Exception.Message) -ForegroundColor Red
     throw
