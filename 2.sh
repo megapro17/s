@@ -1,8 +1,35 @@
 #!/bin/bash
 set -euo pipefail
-#curl -fsSL https://raw.githubusercontent.com/megapro17/s/refs/heads/master/2.sh | bash
+# curl -fsSL https://raw.githubusercontent.com/megapro17/s/refs/heads/master/2.sh | bash
+# curl -fsSL https://raw.githubusercontent.com/megapro17/s/refs/heads/master/2.sh | sudo bash
+# curl -fsSL https://raw.githubusercontent.com/megapro17/s/refs/heads/master/2.sh | bash -s -- --keys-only
+
+usage() {
+    cat <<'EOF'
+Usage: 2.sh [--keys-only]
+
+  (без аргументов)  обновить ключи и отключить вход по паролю в sshd
+  --keys-only, -k   обновить только authorized_keys, sshd_config не трогать
+  -h, --help        показать эту справку
+
+Нужен root (sudo) для изменения sshd_config; --keys-only работает от обычного пользователя.
+EOF
+}
 
 main() {
+    local keys_only=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --keys-only|-k) keys_only=true ;;
+            -h|--help) usage; return 0 ;;
+            *) echo "❌ Неизвестный аргумент: $1" >&2; usage >&2; return 2 ;;
+        esac
+        shift
+    done
+
+    # Новые файлы сразу получают 600/700, чтобы не делать лишний chmod.
+    umask 077
+
     # ==========================================
     # 0. Окружение и пользователь
     # ==========================================
@@ -37,6 +64,11 @@ main() {
         exit 1
     fi
 
+    if [[ "$keys_only" == false && "$is_termux" == false && "$(id -u)" -ne 0 ]]; then
+        echo "❌ Для изменения sshd_config нужен root: запустите через sudo или с --keys-only." >&2
+        exit 1
+    fi
+
     local ssh_dir="$target_home/.ssh"
     local authorized_keys="$ssh_dir/authorized_keys"
 
@@ -47,7 +79,7 @@ main() {
         local expected_mode="$1"
         local path="$2"
         local current_mode
-        current_mode="$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Op' "$path" 2>/dev/null | tail -c 4 || true)"
+        current_mode="$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null || true)"
 
         if [[ "$current_mode" != "$expected_mode" ]]; then
             chmod "$expected_mode" "$path"
@@ -59,7 +91,6 @@ main() {
         local expected_owner_group="$1"
         local path="$2"
 
-        # В Termux или без root вызов chown пропускается
         if [[ "$is_termux" == false && "$(id -u)" -eq 0 ]]; then
             local current_owner_group
             current_owner_group="$(stat -c '%U:%G' "$path" 2>/dev/null || true)"
@@ -71,34 +102,39 @@ main() {
         fi
     }
 
+    read_exact() {
+        cat "$1"
+        printf x
+    }
+
     # ==========================================
-    # 1. Получаем ключи в оперативную память
+    # 1. Ключи
     # ==========================================
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "❌ Не найден curl." >&2
+        exit 1
+    fi
+
     local keys
-    keys="$(curl -fsSL https://github.com/megapro17.keys)" || {
+    keys="$(curl -fsSL --connect-timeout 10 --max-time 30 https://github.com/megapro17.keys)" || {
         echo "❌ Ошибка: не удалось скачать ключи." >&2
         exit 1
     }
+    keys="${keys//$'\r'/}"
+    keys="$(printf '%s\n' "$keys" | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
 
     if [[ -z "$keys" ]]; then
         echo "❌ Ошибка: GitHub вернул пустой список ключей." >&2
         exit 1
     fi
 
-    # ==========================================
-    # 2. Каталог ~/.ssh
-    # ==========================================
     if [[ ! -d "$ssh_dir" ]]; then
         mkdir -p "$ssh_dir"
         echo "✅ Создан каталог $ssh_dir"
     fi
-
     apply_mode 700 "$ssh_dir"
     apply_owner "$target_user:$target_group" "$ssh_dir"
 
-    # ==========================================
-    # 3. Файл authorized_keys
-    # ==========================================
     local current_keys=""
     if [[ -f "$authorized_keys" ]]; then
         current_keys="$(cat "$authorized_keys")"
@@ -114,50 +150,179 @@ main() {
     apply_mode 600 "$authorized_keys"
     apply_owner "$target_user:$target_group" "$authorized_keys"
 
+    if [[ "$keys_only" == true ]]; then
+        echo "ℹ️ Режим --keys-only: sshd_config не изменялся."
+        return 0
+    fi
+
     # ==========================================
-    # 4. Конфигурация SSH
+    # 2. Конфигурация SSH (только key-only вход)
     # ==========================================
     local sys_prefix="${PREFIX:-}"
+    local sshd_config="$sys_prefix/etc/ssh/sshd_config"
     local conf_dir="$sys_prefix/etc/ssh/sshd_config.d"
-    local conf_file="$conf_dir/01-keys-only.conf"
+    local dropin_file="$conf_dir/01-keys-only.conf"
 
-    local desired_conf
-    desired_conf=$(cat <<'EOF'
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-AuthenticationMethods publickey
-EOF
-    )
+    if [[ ! -f "$sshd_config" ]]; then
+        echo "❌ Не найден $sshd_config (OpenSSH server установлен?)" >&2
+        exit 1
+    fi
 
+    local -a desired_lines=()
     if [[ "$is_termux" == false ]]; then
-        desired_conf="PermitRootLogin no"$'\n'"$desired_conf"
+        desired_lines+=('PermitRootLogin no')
+    fi
+    desired_lines+=(
+        'PubkeyAuthentication yes'
+        'PasswordAuthentication no'
+        'KbdInteractiveAuthentication no'
+        'AuthenticationMethods publickey'
+    )
+    local desired_conf
+    desired_conf="$(printf '%s\n' "${desired_lines[@]}")"
+
+    local use_dropin=false
+    if grep -Eq '^[[:space:]]*Include[[:space:]]+.*sshd_config\.d/' "$sshd_config"; then
+        use_dropin=true
     fi
 
-    if [[ ! -d "$conf_dir" ]]; then
-        mkdir -p "$conf_dir"
-    fi
+    local conf_file=""
+    local old_content=""
+    local existed_conf=false
+    local changed_conf=false
 
-    local current_conf=""
-    if [[ -f "$conf_file" ]]; then
-        current_conf="$(cat "$conf_file")"
-    fi
+    if [[ "$use_dropin" == true ]]; then
+        conf_file="$dropin_file"
+        if [[ ! -d "$conf_dir" ]]; then
+            mkdir -p "$conf_dir"
+            echo "✅ Создан каталог $conf_dir"
+        fi
+        if [[ -f "$conf_file" ]]; then
+            existed_conf=true
+            old_content="$(read_exact "$conf_file")"
+            old_content="${old_content%x}"
+        fi
 
-    if [[ "$desired_conf" != "$current_conf" ]]; then
-        printf '%s\n' "$desired_conf" > "$conf_file"
-        echo "✅ Конфигурация SSH обновлена."
-        if [[ "$is_termux" == true ]]; then
-            echo "🔄 Перезапустите SSH в Termux: pkill sshd && sshd"
+        local new_content="${desired_conf}"$'\n'
+        if [[ "$old_content" == "$new_content" ]]; then
+            echo "ℹ️ Конфигурация SSH не изменилась: $conf_file"
         else
-            echo "🔄 Перезапустите SSH сервер (например: systemctl restart ssh / sshd)."
+            printf '%s' "$new_content" > "$conf_file"
+            changed_conf=true
+            echo "✅ Конфигурация SSH обновлена: $conf_file"
+        fi
+        apply_mode 600 "$conf_file"
+        if [[ "$is_termux" == false ]]; then
+            apply_owner "root:root" "$conf_file"
         fi
     else
-        echo "ℹ️ Конфигурация SSH не изменилась."
+        # В основном sshd_config: убираем старые активные директивы и добавляем
+        # канонический блок в начало (OpenSSH берёт первое значение ключевого слова).
+        conf_file="$sshd_config"
+        existed_conf=true
+        old_content="$(read_exact "$sshd_config")"
+        old_content="${old_content%x}"
+
+        local strip_pattern='^[[:space:]]*(pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods)([[:space:]]|$)'
+        if [[ "$is_termux" == false ]]; then
+            strip_pattern='^[[:space:]]*(pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods|permitrootlogin)([[:space:]]|$)'
+        fi
+
+        local -a kept=()
+        local line lc
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            lc="${line,,}"
+            if [[ "$lc" =~ $strip_pattern ]]; then
+                continue
+            fi
+            kept+=("$line")
+        done < "$sshd_config"
+
+        local -a new_lines=("${desired_lines[@]}")
+        if [[ ${#kept[@]} -gt 0 ]]; then
+            new_lines+=("${kept[@]}")
+        fi
+        local new_content
+        new_content="$( {
+            printf '%s\n' "${new_lines[@]}"
+            printf x
+        } )"
+        new_content="${new_content%x}"
+
+        if [[ "$old_content" == "$new_content" ]]; then
+            echo "ℹ️ Конфигурация SSH не изменилась: $conf_file"
+        else
+            printf '%s' "$new_content" > "$sshd_config"
+            changed_conf=true
+            echo "✅ Конфигурация SSH обновлена: $conf_file"
+        fi
     fi
 
-    apply_mode 600 "$conf_file"
-    if [[ "$is_termux" == false ]]; then
-        apply_owner "root:root" "$conf_file"
+    # ==========================================
+    # 3. Проверка и применение конфигурации
+    # ==========================================
+    if [[ "$changed_conf" == false ]]; then
+        return 0
+    fi
+
+    local sshd_bin=""
+    if command -v sshd >/dev/null 2>&1; then
+        sshd_bin="$(command -v sshd)"
+    elif [[ -x "$sys_prefix/sbin/sshd" ]]; then
+        sshd_bin="$sys_prefix/sbin/sshd"
+    elif [[ -x "$sys_prefix/bin/sshd" ]]; then
+        sshd_bin="$sys_prefix/bin/sshd"
+    elif [[ -x /usr/sbin/sshd ]]; then
+        sshd_bin=/usr/sbin/sshd
+    fi
+
+    if [[ -n "$sshd_bin" ]]; then
+        if ! "$sshd_bin" -t -f "$sshd_config"; then
+            echo "❌ sshd -t не прошёл, возвращаю старую конфигурацию." >&2
+            if [[ "$existed_conf" == true ]]; then
+                printf '%s' "$old_content" > "$conf_file"
+            else
+                rm -f "$conf_file"
+            fi
+            exit 1
+        fi
+    else
+        echo "⚠️ sshd не найден — конфигурация не проверена." >&2
+    fi
+
+    if [[ "$is_termux" == true ]]; then
+        local sshd_pid=""
+        sshd_pid="$(pgrep -o -x sshd 2>/dev/null || true)"
+        if [[ -n "$sshd_pid" ]]; then
+            kill -HUP "$sshd_pid" 2>/dev/null || true
+            echo "✅ sshd перечитал конфигурацию."
+        else
+            echo "ℹ️ Запустите SSH в Termux: sshd"
+        fi
+    elif command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet sshd 2>/dev/null; then
+            if systemctl reload sshd; then
+                echo "✅ sshd перечитал конфигурацию."
+            else
+                echo "⚠️ Не удалось перезагрузить sshd — перезапустите вручную." >&2
+            fi
+        elif systemctl is-active --quiet ssh 2>/dev/null; then
+            if systemctl reload ssh; then
+                echo "✅ sshd перечитал конфигурацию."
+            else
+                echo "⚠️ Не удалось перезагрузить ssh — перезапустите вручную." >&2
+            fi
+        else
+            echo "🔄 Служба sshd/ssh не активна — перезапустите SSH вручную."
+        fi
+    elif command -v service >/dev/null 2>&1; then
+        if service sshd reload >/dev/null 2>&1 || service ssh reload >/dev/null 2>&1; then
+            echo "✅ sshd перечитал конфигурацию."
+        else
+            echo "🔄 Перезапустите SSH сервер вручную (например: systemctl restart ssh / sshd)."
+        fi
+    else
+        echo "🔄 Перезапустите SSH сервер вручную (чтобы применить конфигурацию)."
     fi
 }
 

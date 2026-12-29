@@ -106,6 +106,70 @@ function Test-SshListener {
     }
 }
 
+function ConvertTo-SidValue([object]$Identity) {
+    if ($Identity -is [Security.Principal.SecurityIdentifier]) { return $Identity.Value }
+    $name = [string]$Identity.Value
+    if ($name -match '^S-\d-') {
+        try { return (New-Object Security.Principal.SecurityIdentifier($name)).Value } catch { return $null }
+    }
+    try {
+        return (New-Object Security.Principal.NTAccount($name)).Translate(
+            [Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        return $null
+    }
+}
+
+function Get-OwnerSidValue([object]$Acl) {
+    $owner = [string]$Acl.Owner
+    if (-not $owner) { return $null }
+    if ($owner -match '^S-\d-') {
+        try { return (New-Object Security.Principal.SecurityIdentifier($owner)).Value } catch { return $null }
+    }
+    try {
+        return (New-Object Security.Principal.NTAccount($owner)).Translate(
+            [Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        return $null
+    }
+}
+
+function Test-KeysAcl([string]$Path, [string[]]$GrantSids, [string]$OwnerSid) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return $false }
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+
+    if ($OwnerSid) {
+        $actualOwner = Get-OwnerSidValue $acl
+        if ($actualOwner -ne $OwnerSid) { return $false }
+    }
+
+    $rules = @($acl.Access)
+    if ($rules.Count -ne $GrantSids.Count) { return $false }
+
+    $seen = @{}
+    foreach ($rule in $rules) {
+        if ([string]$rule.AccessControlType -ne 'Allow') { return $false }
+        if ($rule.IsInherited) { return $false }
+        if ([string]$rule.FileSystemRights -ne 'FullControl') { return $false }
+        if ([string]$rule.InheritanceFlags -ne 'None') { return $false }
+        if ([string]$rule.PropagationFlags -ne 'None') { return $false }
+
+        $sid = ConvertTo-SidValue $rule.IdentityReference
+        if (-not $sid) { return $false }
+        if ($GrantSids -notcontains $sid) { return $false }
+        if ($seen.ContainsKey($sid)) { return $false }
+        $seen[$sid] = $true
+    }
+
+    foreach ($sid in $GrantSids) {
+        if (-not $seen.ContainsKey($sid)) { return $false }
+    }
+    return $true
+}
+
 try {
     try {
         [Net.ServicePointManager]::SecurityProtocol =
@@ -147,11 +211,16 @@ try {
         $adminKeys = Join-Path $sshProgramData 'administrators_authorized_keys'
         Update-KeysFile $adminKeys
 
-        $adminsAccount = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate(
-            [Security.Principal.NTAccount]
-        ).Value
-        Set-KeysAcl -Path $adminKeys -GrantSids @('S-1-5-18', 'S-1-5-32-544') -Owner $adminsAccount
-        Write-Host "Fixed ACL: $adminKeys"
+        $adminSids = @('S-1-5-18', 'S-1-5-32-544')
+        if (Test-KeysAcl -Path $adminKeys -GrantSids $adminSids -OwnerSid 'S-1-5-32-544') {
+            Write-Host "ACL up to date: $adminKeys"
+        } else {
+            $adminsAccount = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate(
+                [Security.Principal.NTAccount]
+            ).Value
+            Set-KeysAcl -Path $adminKeys -GrantSids $adminSids -Owner $adminsAccount
+            Write-Host "Fixed ACL: $adminKeys"
+        }
     }
 
     $userSshDir = Join-Path $env:USERPROFILE '.ssh'
@@ -160,8 +229,13 @@ try {
     }
     $userKeys = Join-Path $userSshDir 'authorized_keys'
     Update-KeysFile $userKeys
-    Set-KeysAcl -Path $userKeys -GrantSids @($meSid, 'S-1-5-18') -Owner ''
-    Write-Host "Fixed ACL: $userKeys"
+    $userSids = @($meSid, 'S-1-5-18')
+    if (Test-KeysAcl -Path $userKeys -GrantSids $userSids -OwnerSid '') {
+        Write-Host "ACL up to date: $userKeys"
+    } else {
+        Set-KeysAcl -Path $userKeys -GrantSids $userSids -Owner ''
+        Write-Host "Fixed ACL: $userKeys"
+    }
 
     $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
     $svcInfo = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
