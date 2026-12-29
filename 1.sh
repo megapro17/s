@@ -6,21 +6,26 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: 1.sh [--keys-only]
+Usage: 1.sh [--keys-only] [--root]
 
   (без аргументов)  обновить ключи и отключить вход по паролю в sshd
   --keys-only, -k   обновить только authorized_keys, sshd_config и фаервол не трогать
+  --root            разрешить цель root (ключи в /root/.ssh, PermitRootLogin prohibit-password)
   -h, --help        показать эту справку
 
+Правильный запуск: sudo bash 1.sh (цель — пользователь, вызвавший sudo).
+Без аргументов от root: выбирается единственный обычный пользователь; если только root — ошибка.
 Нужен root (sudo) для изменения sshd_config; --keys-only работает от обычного пользователя.
 EOF
 }
 
 main() {
     local keys_only=false
+    local allow_root=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --keys-only|-k) keys_only=true ;;
+            --root) allow_root=true ;;
             -h|--help) usage; return 0 ;;
             *) echo "❌ Неизвестный аргумент: $1" >&2; usage >&2; return 2 ;;
         esac
@@ -45,11 +50,38 @@ main() {
         target_group="$(id -gn)"
         target_home="${HOME:-/data/data/com.termux/files/home}"
     else
-        if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        if [[ "$allow_root" == true ]]; then
+            target_user="root"
+            echo "ℹ️ Аргумент --root: цель — root."
+        elif [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
             target_user="$SUDO_USER"
+        elif [[ "$(id -u)" -eq 0 ]]; then
+            local -a regular_users=()
+            local p_name p_pw p_uid p_gid p_gecos p_home p_shell
+            while IFS=: read -r p_name p_pw p_uid p_gid p_gecos p_home p_shell; do
+                [[ "$p_uid" =~ ^[0-9]+$ ]] || continue
+                (( p_uid >= 1000 && p_uid < 60000 )) || continue
+                [[ -n "$p_home" && -d "$p_home" && "$p_home" != "/" ]] || continue
+                case "$p_shell" in
+                    */nologin|*/false|/bin/sync|/usr/sbin/nologin) continue ;;
+                esac
+                regular_users+=("$p_name")
+            done < /etc/passwd
+
+            if (( ${#regular_users[@]} == 0 )); then
+                echo "❌ Запуск от root, но обычных пользователей нет (только root). Создайте пользователя, запустите через sudo от него или укажите --root." >&2
+                exit 1
+            elif (( ${#regular_users[@]} == 1 )); then
+                target_user="${regular_users[0]}"
+                echo "ℹ️ Запуск от root: выбран единственный обычный пользователь $target_user."
+            else
+                echo "❌ Запуск от root и найдено несколько пользователей: ${regular_users[*]}. Запустите через sudo от нужного пользователя или укажите --root." >&2
+                exit 1
+            fi
         else
             target_user="$(id -un)"
         fi
+
         if command -v getent >/dev/null 2>&1; then
             target_home="$(getent passwd "$target_user" | cut -d: -f6)"
         else

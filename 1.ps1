@@ -242,6 +242,15 @@ try {
     }
 
     $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if ($service -and $service.StartType -ne 'Automatic') {
+        try {
+            Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop
+            Write-Host 'sshd startup type set to Automatic.'
+            $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        } catch {
+            Write-Warning ("Could not set sshd startup type: " + $_.Exception.Message)
+        }
+    }
     $svcInfo = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
     $sshdExe = $null
     if ($svcInfo -and $svcInfo.PathName) {
@@ -353,11 +362,6 @@ try {
                 throw
             }
 
-            $service = Get-Service -Name sshd
-            if ($service.StartType -ne 'Automatic') {
-                Set-Service -Name sshd -StartupType Automatic
-                Write-Host 'sshd startup type set to Automatic.'
-            }
             Ensure-SshFirewallRule
             Test-SshListener
             Write-Host 'DONE: keys installed, password login disabled.'
