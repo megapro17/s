@@ -392,7 +392,13 @@ main() {
             echo "⚠️ sshd не найден — конфигурация не проверена." >&2
         fi
 
-        if [[ "$is_termux" == true ]]; then
+    fi
+
+    # ==========================================
+    # 3.1. Служба SSH: автозапуск и применение конфигурации
+    # ==========================================
+    if [[ "$is_termux" == true ]]; then
+        if [[ "$changed_conf" == true ]]; then
             local sshd_pid=""
             sshd_pid="$(pgrep -o -x sshd 2>/dev/null || true)"
             if [[ -n "$sshd_pid" ]]; then
@@ -401,25 +407,67 @@ main() {
             else
                 echo "ℹ️ Запустите SSH в Termux: sshd"
             fi
-        elif command -v systemctl >/dev/null 2>&1; then
-            if systemctl is-active --quiet sshd 2>/dev/null; then
-                systemctl reload sshd && echo "✅ sshd перечитал конфигурацию." || \
-                    echo "⚠️ Не удалось перезагрузить sshd — перезапустите вручную." >&2
-            elif systemctl is-active --quiet ssh 2>/dev/null; then
-                systemctl reload ssh && echo "✅ sshd перечитал конфигурацию." || \
-                    echo "⚠️ Не удалось перезагрузить ssh — перезапустите вручную." >&2
-            else
-                echo "🔄 Служба sshd/ssh не активна — перезапустите SSH вручную."
+        fi
+    elif command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        local ssh_unit=""
+        local candidate
+        for candidate in sshd.service ssh.service ssh.socket; do
+            if systemctl is-active --quiet "$candidate" 2>/dev/null; then
+                ssh_unit="$candidate"
+                break
             fi
-        elif command -v service >/dev/null 2>&1; then
+        done
+        if [[ -z "$ssh_unit" ]]; then
+            for candidate in sshd.service ssh.service ssh.socket; do
+                if systemctl cat "$candidate" >/dev/null 2>&1; then
+                    ssh_unit="$candidate"
+                    break
+                fi
+            done
+        fi
+
+        if [[ -n "$ssh_unit" ]]; then
+            local was_active=false
+            systemctl is-active --quiet "$ssh_unit" 2>/dev/null && was_active=true
+
+            local enabled_state=""
+            enabled_state="$(systemctl is-enabled "$ssh_unit" 2>/dev/null || true)"
+            if [[ "$enabled_state" != "enabled" && "$enabled_state" != "static" && "$enabled_state" != "alias" ]]; then
+                if systemctl enable "$ssh_unit" >/dev/null 2>&1; then
+                    echo "✅ Автозапуск службы включён: $ssh_unit"
+                else
+                    echo "⚠️ Не удалось включить автозапуск: $ssh_unit" >&2
+                fi
+            fi
+
+            if [[ "$was_active" == false ]]; then
+                if systemctl start "$ssh_unit" >/dev/null 2>&1; then
+                    echo "✅ Служба запущена: $ssh_unit"
+                else
+                    echo "⚠️ Не удалось запустить службу: $ssh_unit" >&2
+                fi
+            elif [[ "$changed_conf" == true ]]; then
+                if [[ "$ssh_unit" == "ssh.socket" ]]; then
+                    echo "ℹ️ Активен ssh.socket — новая конфигурация применится к новым подключениям."
+                elif systemctl reload "$ssh_unit" >/dev/null 2>&1; then
+                    echo "✅ sshd перечитал конфигурацию."
+                else
+                    echo "⚠️ Не удалось перезагрузить $ssh_unit — перезапустите вручную." >&2
+                fi
+            fi
+        else
+            echo "🔄 systemd-служба sshd/ssh не найдена — запустите SSH вручную."
+        fi
+    elif command -v service >/dev/null 2>&1; then
+        if [[ "$changed_conf" == true ]]; then
             if service sshd reload >/dev/null 2>&1 || service ssh reload >/dev/null 2>&1; then
                 echo "✅ sshd перечитал конфигурацию."
             else
                 echo "🔄 Перезапустите SSH сервер вручную (например: systemctl restart ssh / sshd)."
             fi
-        else
-            echo "🔄 Перезапустите SSH сервер вручную (чтобы применить конфигурацию)."
         fi
+    elif [[ "$changed_conf" == true ]]; then
+        echo "🔄 Перезапустите SSH сервер вручную (чтобы применить конфигурацию)."
     fi
 
     # ==========================================
