@@ -37,6 +37,72 @@ function Set-KeysAcl([string]$Path, [string[]]$GrantSids, [string]$Owner) {
     if ($LASTEXITCODE -ne 0) { throw "icacls grant failed: $Path" }
 }
 
+function Test-SshFirewallRule([object]$Rule) {
+    if (-not $Rule) { return $false }
+    if ([string]$Rule.Enabled -ne 'True') { return $false }
+    if ([string]$Rule.Direction -ne 'Inbound') { return $false }
+    if ([string]$Rule.Action -ne 'Allow') { return $false }
+    if ([string]$Rule.Profile -ne 'Any') { return $false }
+
+    $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $Rule -ErrorAction SilentlyContinue
+    if (-not $portFilter) { return $false }
+    if ([string]$portFilter.Protocol -ne 'TCP') { return $false }
+    $ports = @($portFilter.LocalPort)
+    if (($ports -notcontains '22') -and ($ports -notcontains 'Any')) { return $false }
+    return $true
+}
+
+function Ensure-SshFirewallRule {
+    try {
+        $sshRules = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match 'ssh' -or $_.DisplayName -match 'ssh'
+        })
+        foreach ($rule in $sshRules) {
+            if (Test-SshFirewallRule $rule) {
+                Write-Host ("Firewall rule OK: " + $rule.DisplayName)
+                return
+            }
+        }
+
+        $ruleName = 'OpenSSH-Server-In-TCP'
+        $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Set-NetFirewallRule -Name $ruleName -Enabled True -Direction Inbound -Action Allow -Profile Any -ErrorAction Stop | Out-Null
+            $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $existing -ErrorAction SilentlyContinue
+            if ($portFilter) {
+                Set-NetFirewallPortFilter -AssociatedNetFirewallRule $existing -Protocol TCP -LocalPort 22 -ErrorAction Stop | Out-Null
+            }
+            Write-Host "Updated firewall rule: $ruleName (TCP 22, Any profile)"
+        } else {
+            New-NetFirewallRule -Name $ruleName -DisplayName 'OpenSSH SSH Server (sshd) TCP 22' `
+                -Enabled True -Direction Inbound -Protocol TCP -Action Allow `
+                -LocalPort 22 -Profile Any -ErrorAction Stop | Out-Null
+            Write-Host "Added firewall rule: $ruleName (TCP 22, Any profile)"
+        }
+    } catch {
+        Write-Warning ("Firewall check failed: " + $_.Exception.Message)
+    }
+}
+
+function Test-SshListener {
+    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue)
+    if ($listeners.Count -eq 0) {
+        Write-Warning 'sshd is not listening on port 22.'
+        $log = Join-Path $sshProgramData 'logs\sshd.log'
+        if (Test-Path -LiteralPath $log) {
+            Write-Host "Last lines of ${log}:"
+            Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+        }
+        return
+    }
+
+    $addresses = @($listeners | ForEach-Object { $_.LocalAddress } | Select-Object -Unique)
+    Write-Host ("sshd listening on port 22: " + ($addresses -join ', '))
+    if (-not (($addresses -contains '0.0.0.0') -or ($addresses -contains '::'))) {
+        Write-Warning 'sshd listens only on loopback. Remove/comment ListenAddress in sshd_config to accept remote connections.'
+    }
+}
+
 try {
     try {
         [Net.ServicePointManager]::SecurityProtocol =
@@ -136,6 +202,10 @@ try {
 
     if (-not $sshdConfig) {
         Write-Warning 'sshd_config not found (OpenSSH Server may not be installed). Keys are installed; password-login settings were not changed.'
+        if ($service) {
+            Ensure-SshFirewallRule
+            Test-SshListener
+        }
         Write-Host 'DONE: keys installed (sshd_config not found).'
     } else {
         # OpenSSH uses the first value of each keyword, so replace all active copies
@@ -207,6 +277,8 @@ try {
                 Set-Service -Name sshd -StartupType Automatic
                 Write-Host 'sshd startup type set to Automatic.'
             }
+            Ensure-SshFirewallRule
+            Test-SshListener
             Write-Host 'DONE: keys installed, password login disabled.'
         } else {
             Write-Warning "sshd service not found; config updated at $sshdConfig and will apply when OpenSSH Server is started."
