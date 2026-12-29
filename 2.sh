@@ -107,6 +107,74 @@ main() {
         printf x
     }
 
+    ensure_ssh_firewall() {
+        local port="$1"
+        local handled=false
+
+        if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+            handled=true
+            local perm_changed=false
+            if [[ "$port" == "22" ]]; then
+                if ! firewall-cmd --permanent --query-service=ssh >/dev/null 2>&1; then
+                    if firewall-cmd --permanent --add-service=ssh >/dev/null; then
+                        perm_changed=true
+                    else
+                        echo "⚠️ firewalld: не удалось добавить service ssh." >&2
+                    fi
+                fi
+                if [[ "$perm_changed" == true ]]; then
+                    firewall-cmd --reload >/dev/null || echo "⚠️ firewalld: не удалось выполнить reload." >&2
+                    echo "✅ firewalld: разрешён SSH (service ssh)."
+                elif ! firewall-cmd --query-service=ssh >/dev/null 2>&1; then
+                    firewall-cmd --add-service=ssh >/dev/null || echo "⚠️ firewalld: не удалось разрешить SSH в runtime." >&2
+                    echo "✅ firewalld: SSH разрешён в runtime."
+                else
+                    echo "ℹ️ firewalld: SSH уже разрешён."
+                fi
+            else
+                local port_rule="${port}/tcp"
+                if ! firewall-cmd --permanent --query-port="$port_rule" >/dev/null 2>&1; then
+                    if firewall-cmd --permanent --add-port="$port_rule" >/dev/null; then
+                        perm_changed=true
+                    else
+                        echo "⚠️ firewalld: не удалось добавить порт $port_rule." >&2
+                    fi
+                fi
+                if [[ "$perm_changed" == true ]]; then
+                    firewall-cmd --reload >/dev/null || echo "⚠️ firewalld: не удалось выполнить reload." >&2
+                    echo "✅ firewalld: разрешён порт $port_rule."
+                elif ! firewall-cmd --query-port="$port_rule" >/dev/null 2>&1; then
+                    firewall-cmd --add-port="$port_rule" >/dev/null || echo "⚠️ firewalld: не удалось разрешить порт в runtime." >&2
+                    echo "✅ firewalld: порт $port_rule разрешён в runtime."
+                else
+                    echo "ℹ️ firewalld: порт $port_rule уже разрешён."
+                fi
+            fi
+        fi
+
+        if command -v ufw >/dev/null 2>&1; then
+            local ufw_status
+            ufw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
+            if printf '%s\n' "$ufw_status" | grep -qi '^Status: active'; then
+                handled=true
+                local match_re="(^|[[:space:]])(OpenSSH|${port}|${port}/tcp)([[:space:]]|$)"
+                if printf '%s\n' "$ufw_status" | grep -Eq "$match_re"; then
+                    echo "ℹ️ ufw: SSH (${port}/tcp) уже разрешён."
+                else
+                    if ufw allow "${port}/tcp" >/dev/null; then
+                        echo "✅ ufw: разрешён ${port}/tcp."
+                    else
+                        echo "⚠️ ufw: не удалось разрешить ${port}/tcp." >&2
+                    fi
+                fi
+            fi
+        fi
+
+        if [[ "$handled" == false ]]; then
+            echo "ℹ️ Активный firewalld/ufw не обнаружен — фаервол не трогал."
+        fi
+    }
+
     # ==========================================
     # 1. Ключи
     # ==========================================
@@ -261,69 +329,85 @@ main() {
     # ==========================================
     # 3. Проверка и применение конфигурации
     # ==========================================
-    if [[ "$changed_conf" == false ]]; then
-        return 0
-    fi
+    if [[ "$changed_conf" == true ]]; then
+        local sshd_bin=""
+        if command -v sshd >/dev/null 2>&1; then
+            sshd_bin="$(command -v sshd)"
+        elif [[ -x "$sys_prefix/sbin/sshd" ]]; then
+            sshd_bin="$sys_prefix/sbin/sshd"
+        elif [[ -x "$sys_prefix/bin/sshd" ]]; then
+            sshd_bin="$sys_prefix/bin/sshd"
+        elif [[ -x /usr/sbin/sshd ]]; then
+            sshd_bin=/usr/sbin/sshd
+        fi
 
-    local sshd_bin=""
-    if command -v sshd >/dev/null 2>&1; then
-        sshd_bin="$(command -v sshd)"
-    elif [[ -x "$sys_prefix/sbin/sshd" ]]; then
-        sshd_bin="$sys_prefix/sbin/sshd"
-    elif [[ -x "$sys_prefix/bin/sshd" ]]; then
-        sshd_bin="$sys_prefix/bin/sshd"
-    elif [[ -x /usr/sbin/sshd ]]; then
-        sshd_bin=/usr/sbin/sshd
-    fi
-
-    if [[ -n "$sshd_bin" ]]; then
-        if ! "$sshd_bin" -t -f "$sshd_config"; then
-            echo "❌ sshd -t не прошёл, возвращаю старую конфигурацию." >&2
-            if [[ "$existed_conf" == true ]]; then
-                printf '%s' "$old_content" > "$conf_file"
-            else
-                rm -f "$conf_file"
+        if [[ -n "$sshd_bin" ]]; then
+            if ! "$sshd_bin" -t -f "$sshd_config"; then
+                echo "❌ sshd -t не прошёл, возвращаю старую конфигурацию." >&2
+                if [[ "$existed_conf" == true ]]; then
+                    printf '%s' "$old_content" > "$conf_file"
+                else
+                    rm -f "$conf_file"
+                fi
+                exit 1
             fi
-            exit 1
-        fi
-    else
-        echo "⚠️ sshd не найден — конфигурация не проверена." >&2
-    fi
-
-    if [[ "$is_termux" == true ]]; then
-        local sshd_pid=""
-        sshd_pid="$(pgrep -o -x sshd 2>/dev/null || true)"
-        if [[ -n "$sshd_pid" ]]; then
-            kill -HUP "$sshd_pid" 2>/dev/null || true
-            echo "✅ sshd перечитал конфигурацию."
         else
-            echo "ℹ️ Запустите SSH в Termux: sshd"
+            echo "⚠️ sshd не найден — конфигурация не проверена." >&2
         fi
-    elif command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active --quiet sshd 2>/dev/null; then
-            if systemctl reload sshd; then
+
+        if [[ "$is_termux" == true ]]; then
+            local sshd_pid=""
+            sshd_pid="$(pgrep -o -x sshd 2>/dev/null || true)"
+            if [[ -n "$sshd_pid" ]]; then
+                kill -HUP "$sshd_pid" 2>/dev/null || true
                 echo "✅ sshd перечитал конфигурацию."
             else
-                echo "⚠️ Не удалось перезагрузить sshd — перезапустите вручную." >&2
+                echo "ℹ️ Запустите SSH в Termux: sshd"
             fi
-        elif systemctl is-active --quiet ssh 2>/dev/null; then
-            if systemctl reload ssh; then
+        elif command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-active --quiet sshd 2>/dev/null; then
+                if systemctl reload sshd; then
+                    echo "✅ sshd перечитал конфигурацию."
+                else
+                    echo "⚠️ Не удалось перезагрузить sshd — перезапустите вручную." >&2
+                fi
+            elif systemctl is-active --quiet ssh 2>/dev/null; then
+                if systemctl reload ssh; then
+                    echo "✅ sshd перечитал конфигурацию."
+                else
+                    echo "⚠️ Не удалось перезагрузить ssh — перезапустите вручную." >&2
+                fi
+            else
+                echo "🔄 Служба sshd/ssh не активна — перезапустите SSH вручную."
+            fi
+        elif command -v service >/dev/null 2>&1; then
+            if service sshd reload >/dev/null 2>&1 || service ssh reload >/dev/null 2>&1; then
                 echo "✅ sshd перечитал конфигурацию."
             else
-                echo "⚠️ Не удалось перезагрузить ssh — перезапустите вручную." >&2
+                echo "🔄 Перезапустите SSH сервер вручную (например: systemctl restart ssh / sshd)."
             fi
         else
-            echo "🔄 Служба sshd/ssh не активна — перезапустите SSH вручную."
+            echo "🔄 Перезапустите SSH сервер вручную (чтобы применить конфигурацию)."
         fi
-    elif command -v service >/dev/null 2>&1; then
-        if service sshd reload >/dev/null 2>&1 || service ssh reload >/dev/null 2>&1; then
-            echo "✅ sshd перечитал конфигурацию."
-        else
-            echo "🔄 Перезапустите SSH сервер вручную (например: systemctl restart ssh / sshd)."
-        fi
-    else
-        echo "🔄 Перезапустите SSH сервер вручную (чтобы применить конфигурацию)."
     fi
+
+    # ==========================================
+    # 4. Фаервол (firewalld / ufw)
+    # ==========================================
+    local ssh_port=22
+    local cfg_port=""
+    local line lc
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        lc="${line,,}"
+        if [[ "$lc" =~ ^[[:space:]]*port[[:space:]]+([0-9]+) ]]; then
+            cfg_port="${BASH_REMATCH[1]}"
+            break
+        fi
+    done < "$sshd_config"
+    if [[ -n "$cfg_port" ]]; then
+        ssh_port="$cfg_port"
+    fi
+    ensure_ssh_firewall "$ssh_port"
 }
 
 main "$@"
