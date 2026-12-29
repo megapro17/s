@@ -1,3 +1,7 @@
+# Run in elevated PowerShell:
+#   irm https://raw.githubusercontent.com/megapro17/s/refs/heads/master/1.ps1 | iex
+# Or auto-elevate from a normal PowerShell:
+#   Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/megapro17/s/refs/heads/master/1.ps1 | iex"'
 $ErrorActionPreference = 'Stop'
 
 $keysJoined = $null
