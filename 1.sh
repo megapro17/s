@@ -85,7 +85,14 @@ main() {
         if command -v getent >/dev/null 2>&1; then
             target_home="$(getent passwd "$target_user" | cut -d: -f6)"
         else
-            target_home="${HOME:-}"
+            target_home=""
+            local f_name f_pw f_uid f_gid f_gecos f_home f_shell
+            while IFS=: read -r f_name f_pw f_uid f_gid f_gecos f_home f_shell; do
+                if [[ "$f_name" == "$target_user" ]]; then
+                    target_home="$f_home"
+                    break
+                fi
+            done < /etc/passwd
         fi
         target_group="$(id -gn "$target_user")"
     fi
@@ -111,7 +118,7 @@ main() {
         local path="$2"
         local current_mode
         current_mode="$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null || true)"
-        if [[ "$current_mode" != "$expected_mode" ]]; then
+        if [[ -n "$current_mode" && "$current_mode" != "$expected_mode" ]]; then
             chmod "$expected_mode" "$path"
             echo "✅ Исправлены права ($expected_mode): $path"
         fi
@@ -123,7 +130,7 @@ main() {
         if [[ "$is_termux" == false && "$(id -u)" -eq 0 ]]; then
             local current_owner_group
             current_owner_group="$(stat -c '%U:%G' "$path" 2>/dev/null || true)"
-            if [[ "$current_owner_group" != "$expected_owner_group" ]]; then
+            if [[ -n "$current_owner_group" && "$current_owner_group" != "$expected_owner_group" ]]; then
                 chown "$expected_owner_group" "$path"
                 echo "✅ Исправлен владелец ($expected_owner_group): $path"
             fi
@@ -391,7 +398,6 @@ main() {
         else
             echo "⚠️ sshd не найден — конфигурация не проверена." >&2
         fi
-
     fi
 
     # ==========================================
@@ -411,14 +417,14 @@ main() {
     elif command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         local ssh_unit=""
         local candidate
-        for candidate in sshd.service ssh.service ssh.socket; do
+        for candidate in ssh.service sshd.service ssh.socket; do
             if systemctl is-active --quiet "$candidate" 2>/dev/null; then
                 ssh_unit="$candidate"
                 break
             fi
         done
         if [[ -z "$ssh_unit" ]]; then
-            for candidate in sshd.service ssh.service ssh.socket; do
+            for candidate in ssh.service sshd.service ssh.socket; do
                 if systemctl cat "$candidate" >/dev/null 2>&1; then
                     ssh_unit="$candidate"
                     break
@@ -432,13 +438,16 @@ main() {
 
             local enabled_state=""
             enabled_state="$(systemctl is-enabled "$ssh_unit" 2>/dev/null || true)"
-            if [[ "$enabled_state" != "enabled" && "$enabled_state" != "static" && "$enabled_state" != "alias" ]]; then
-                if systemctl enable "$ssh_unit" >/dev/null 2>&1; then
-                    echo "✅ Автозапуск службы включён: $ssh_unit"
-                else
-                    echo "⚠️ Не удалось включить автозапуск: $ssh_unit" >&2
-                fi
-            fi
+            case "$enabled_state" in
+                enabled|static|alias) ;;
+                *)
+                    if systemctl enable "$ssh_unit" >/dev/null 2>&1; then
+                        echo "✅ Автозапуск службы включён: $ssh_unit"
+                    else
+                        echo "⚠️ Не удалось включить автозапуск: $ssh_unit" >&2
+                    fi
+                    ;;
+            esac
 
             if [[ "$was_active" == false ]]; then
                 if systemctl start "$ssh_unit" >/dev/null 2>&1; then
