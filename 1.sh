@@ -8,20 +8,22 @@ usage() {
     cat <<'EOF'
 Usage: 1.sh [--keys-only] [--root]
 
-  (без аргументов)  обновить ключи и отключить вход по паролю в sshd
-  --keys-only, -k   обновить только authorized_keys, sshd_config и фаервол не трогать
-  --root            разрешить цель root (ключи в /root/.ssh, PermitRootLogin prohibit-password)
+  (без аргументов)  обновить ключи, отключить вход по паролю в sshd и включить SFTP
+  --keys-only, -k   обновить только authorized_keys; sshd_config, автозапуск и фаервол не трогать
+  --root            разрешить цель root (ключи в /root/.ssh, PermitRootLogin prohibit-password; в Termux игнорируется)
   -h, --help        показать эту справку
 
 Правильный запуск: sudo bash 1.sh (цель — пользователь, вызвавший sudo).
 Без аргументов от root: выбирается единственный обычный пользователь; если только root — ошибка.
 Нужен root (sudo) для изменения sshd_config; --keys-only работает от обычного пользователя.
+В Termux настраивается автозапуск sshd (~/.termux/boot или termux-services), если его ещё нет.
 EOF
 }
 
 main() {
     local keys_only=false
     local allow_root=false
+    local termux_start_mode="direct"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --keys-only|-k) keys_only=true ;;
@@ -83,7 +85,7 @@ main() {
         fi
 
         if command -v getent >/dev/null 2>&1; then
-            target_home="$(getent passwd "$target_user" | cut -d: -f6)"
+            target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6 || true)"
         else
             target_home=""
             local f_name f_pw f_uid f_gid f_gecos f_home f_shell
@@ -138,20 +140,231 @@ main() {
     }
 
     read_exact() {
-        cat "$1"
+        cat "$1" || return 1
         printf x
     }
 
     detect_sshd_port() {
-        local cfg="$1" port=22 line lc
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            lc="${line,,}"
-            if [[ "$lc" =~ ^[[:space:]]*port[[:space:]]+([0-9]+) ]]; then
-                port="${BASH_REMATCH[1]}"
-                break
-            fi
-        done < "$cfg"
+        local cfg="$1" dir="${2:-}" port=22 line lc file
+        local -a files=("$cfg")
+        if [[ -n "$dir" && -d "$dir" ]]; then
+            for file in "$dir"/*.conf; do
+                [[ -f "$file" ]] && files+=("$file")
+            done
+        fi
+        for file in "${files[@]}"; do
+            [[ -f "$file" ]] || continue
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                lc="${line,,}"
+                if [[ "$lc" =~ ^[[:space:]]*port[[:space:]]+([0-9]+) ]]; then
+                    port="${BASH_REMATCH[1]}"
+                    printf '%s' "$port"
+                    return 0
+                fi
+            done < "$file"
+        done
         printf '%s' "$port"
+    }
+
+    # Возвращает команду первого активного Subsystem sftp или код 1.
+    # dropin-файл, которым управляет скрипт, можно исключить из поиска.
+    find_active_sftp_subsystem() {
+        local main_cfg="$1" dir="$2" exclude="${3:-}" exclude2="${4:-}"
+        local file line lc rest _kw _name cmd _rest
+        local -a files=("$main_cfg")
+        if [[ -n "$dir" && -d "$dir" ]]; then
+            for file in "$dir"/*.conf; do
+                [[ -f "$file" ]] || continue
+                if [[ -n "$exclude" && "$file" == "$exclude" ]]; then
+                    continue
+                fi
+                if [[ -n "$exclude2" && "$file" == "$exclude2" ]]; then
+                    continue
+                fi
+                files+=("$file")
+            done
+        fi
+        for file in "${files[@]}"; do
+            [[ -f "$file" ]] || continue
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                lc="${line,,}"
+                if [[ "$lc" =~ ^[[:space:]]*subsystem[[:space:]]+sftp[[:space:]]+[^[:space:]] ]]; then
+                    rest="${line#"${line%%[![:space:]]*}"}"
+                    read -r _kw _name cmd _rest <<< "$rest"
+                    printf '%s' "$cmd"
+                    return 0
+                fi
+            done < "$file"
+        done
+        return 1
+    }
+
+    termux_sshd_running() {
+        local prefix="$1" pid=""
+        if [[ -f "$prefix/var/run/sshd.pid" ]]; then
+            pid="$(cat "$prefix/var/run/sshd.pid" 2>/dev/null || true)"
+            if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                return 0
+            fi
+        fi
+        if command -v pgrep >/dev/null 2>&1 && pgrep -x sshd >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    }
+
+    write_managed_file() {
+        local path="$1" mode="$2" content="$3"
+        local old_content=""
+        if [[ -f "$path" ]]; then
+            old_content="$(read_exact "$path")"
+            old_content="${old_content%x}"
+        fi
+        if [[ "$old_content" != "$content" ]]; then
+            printf '%s' "$content" > "$path"
+            echo "✅ Обновлён файл автозапуска Termux: $path"
+        fi
+        apply_mode "$mode" "$path"
+    }
+
+    setup_termux_autostart() {
+        local prefix="$1" home="$2"
+        local boot_dir="$home/.termux/boot"
+        local managed_sshd_boot="$boot_dir/90-sshd.sh"
+        local managed_services_boot="$boot_dir/90-termux-services.sh"
+        local sv_dir="$prefix/var/service"
+        local use_services=false
+        if command -v sv-enable >/dev/null 2>&1 && [[ -x "$sv_dir/sshd/run" ]]; then
+            use_services=true
+        fi
+        termux_start_mode="direct"
+        if [[ "$use_services" == true && ! -e "$sv_dir/sshd/down" ]]; then
+            termux_start_mode="services"
+        fi
+
+        local f existing_autostart="" services_boot=""
+        if [[ -d "$boot_dir" ]]; then
+            for f in "$boot_dir"/*; do
+                [[ -f "$f" ]] || continue
+                [[ "$f" == "$managed_sshd_boot" || "$f" == "$managed_services_boot" ]] && continue
+                if grep -Ev '^[[:space:]]*#' "$f" 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(sshd|sv-enable[[:space:]]+sshd|sv[[:space:]]+up[[:space:]]+sshd)([^[:alnum:]_]|$)'; then
+                    existing_autostart="$f"
+                    break
+                fi
+                if [[ -z "$services_boot" ]] && grep -Ev '^[[:space:]]*#' "$f" 2>/dev/null | grep -Eq '(start-services\.sh|service-daemon|runsvdir)'; then
+                    services_boot="$f"
+                fi
+            done
+        fi
+
+        if [[ -n "$existing_autostart" ]]; then
+            echo "ℹ️ Автозапуск sshd в Termux уже настроен: $existing_autostart"
+            if [[ "$use_services" == true && ! -e "$sv_dir/sshd/down" ]]; then
+                termux_start_mode="services"
+            fi
+            return 0
+        fi
+
+        if [[ "$use_services" == true ]]; then
+            termux_start_mode="services"
+            if [[ -e "$sv_dir/sshd/down" ]]; then
+                SVDIR="$sv_dir" sv-enable sshd >/dev/null 2>&1 || rm -f "$sv_dir/sshd/down"
+                echo "✅ Termux: сервис sshd включён (termux-services)."
+            else
+                echo "ℹ️ Termux: сервис sshd уже включён (termux-services)."
+            fi
+
+            if [[ -z "$services_boot" ]]; then
+                [[ -d "$boot_dir" ]] || mkdir -p "$boot_dir"
+                local services_content
+                services_content="$(cat <<EOF
+#!${prefix}/bin/sh
+# Managed by megapro17/s 1.sh: запуск termux-services при загрузке
+termux-wake-lock 2>/dev/null || true
+if [ -r "${prefix}/etc/profile.d/start-services.sh" ]; then
+    . "${prefix}/etc/profile.d/start-services.sh"
+fi
+EOF
+)"
+                services_content+=$'\n'
+                write_managed_file "$managed_services_boot" 700 "$services_content"
+                echo "ℹ️ Termux: создан автозапуск termux-services; убедитесь, что Termux:Boot установлен и хотя бы раз запущен."
+            else
+                echo "ℹ️ Termux: запуск termux-services при загрузке уже настроен: $services_boot"
+            fi
+
+            if [[ -e "$managed_sshd_boot" ]] && grep -q 'Managed by megapro17/s 1.sh' "$managed_sshd_boot" 2>/dev/null; then
+                rm -f "$managed_sshd_boot"
+                echo "ℹ️ Termux: удалён устаревший прямой автозапуск sshd."
+            fi
+            return 0
+        fi
+
+        [[ -d "$boot_dir" ]] || mkdir -p "$boot_dir"
+        local sshd_boot_content
+        sshd_boot_content="$(cat <<EOF
+#!${prefix}/bin/sh
+# Managed by megapro17/s 1.sh: автозапуск sshd в Termux
+termux-wake-lock 2>/dev/null || true
+PREFIX='${prefix}'
+PATH="\$PREFIX/bin:\$PATH"
+if [ -f "\$PREFIX/var/run/sshd.pid" ]; then
+    pid=\$(cat "\$PREFIX/var/run/sshd.pid" 2>/dev/null)
+    if [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null; then
+        exit 0
+    fi
+fi
+if command -v pgrep >/dev/null 2>&1 && pgrep -x sshd >/dev/null 2>&1; then
+    exit 0
+fi
+exec "\$PREFIX/bin/sshd"
+EOF
+)"
+        sshd_boot_content+=$'\n'
+        write_managed_file "$managed_sshd_boot" 700 "$sshd_boot_content"
+        echo "ℹ️ Termux: автозапуск sshd настроен: $managed_sshd_boot (нужен установленный и запущенный Termux:Boot)."
+        if [[ -e "$managed_services_boot" ]] && grep -q 'Managed by megapro17/s 1.sh' "$managed_services_boot" 2>/dev/null; then
+            rm -f "$managed_services_boot"
+            echo "ℹ️ Termux: удалён устаревший автозапуск termux-services."
+        fi
+    }
+
+    start_termux_sshd() {
+        local prefix="$1" mode="$2"
+        if termux_sshd_running "$prefix"; then
+            return 0
+        fi
+        if [[ "$mode" == "services" ]]; then
+            if command -v service-daemon >/dev/null 2>&1; then
+                service-daemon start >/dev/null 2>&1 || true
+            elif [[ -r "$prefix/etc/profile.d/start-services.sh" ]]; then
+                ( . "$prefix/etc/profile.d/start-services.sh" >/dev/null 2>&1 || true )
+            fi
+            if command -v sv >/dev/null 2>&1; then
+                SVDIR="$prefix/var/service" sv up sshd >/dev/null 2>&1 || true
+            fi
+        else
+            local sshd_cmd=""
+            if [[ -x "$prefix/bin/sshd" ]]; then
+                sshd_cmd="$prefix/bin/sshd"
+            elif command -v sshd >/dev/null 2>&1; then
+                sshd_cmd="$(command -v sshd)"
+            fi
+            if [[ -n "$sshd_cmd" ]]; then
+                "$sshd_cmd" >/dev/null 2>&1 || true
+            fi
+        fi
+        if termux_sshd_running "$prefix"; then
+            echo "✅ sshd запущен."
+            return 0
+        fi
+        sleep 1 2>/dev/null || true
+        if termux_sshd_running "$prefix"; then
+            echo "✅ sshd запущен."
+            return 0
+        fi
+        echo "⚠️ Не удалось запустить sshd автоматически — запустите вручную: sshd" >&2
+        return 1
     }
 
     ensure_ssh_firewall() {
@@ -271,15 +484,43 @@ main() {
     # ==========================================
     local sys_prefix=""
     if [[ "$is_termux" == true ]]; then
-        sys_prefix="${PREFIX:-}"
+        sys_prefix="${PREFIX:-/data/data/com.termux/files/usr}"
+        sys_prefix="${sys_prefix%/}"
     fi
     local sshd_config="$sys_prefix/etc/ssh/sshd_config"
     local conf_dir="$sys_prefix/etc/ssh/sshd_config.d"
-    local dropin_file="$conf_dir/01-keys-only.conf"
+    local dropin_file="$conf_dir/00-keys-only.conf"
+    local legacy_dropin_file="$conf_dir/01-keys-only.conf"
 
     if [[ ! -f "$sshd_config" ]]; then
         echo "❌ Не найден $sshd_config (OpenSSH server установлен?)" >&2
         exit 1
+    fi
+
+    local use_dropin=false
+    if grep -Eq '^[[:space:]]*Include[[:space:]]+.*sshd_config\.d/' "$sshd_config"; then
+        use_dropin=true
+    fi
+
+    local conf_file=""
+    local sftp_exclude=""
+    if [[ "$use_dropin" == true ]]; then
+        conf_file="$dropin_file"
+        sftp_exclude="$conf_file"
+    else
+        conf_file="$sshd_config"
+    fi
+
+    local sftp_scan_dir=""
+    if [[ "$use_dropin" == true ]]; then
+        sftp_scan_dir="$conf_dir"
+    fi
+    local sftp_cmd="" sftp_found=false
+    if sftp_cmd="$(find_active_sftp_subsystem "$sshd_config" "$sftp_scan_dir" "$sftp_exclude" "$legacy_dropin_file")"; then
+        sftp_found=true
+        if [[ -n "$sftp_cmd" && "$sftp_cmd" != "internal-sftp" && "$sftp_cmd" == /* && ! -x "$sftp_cmd" ]]; then
+            echo "⚠️ Subsystem sftp указывает на неисполняемый путь: $sftp_cmd" >&2
+        fi
     fi
 
     local -a desired_lines=()
@@ -296,19 +537,16 @@ main() {
         'KbdInteractiveAuthentication no'
         'AuthenticationMethods publickey'
     )
+    if [[ "$sftp_found" == false ]]; then
+        desired_lines+=('Subsystem sftp internal-sftp')
+    fi
     local desired_content
     desired_content="$(printf '%s\n' "${desired_lines[@]}")"
     desired_content+=$'\n'
 
-    local use_dropin=false
-    if grep -Eq '^[[:space:]]*Include[[:space:]]+.*sshd_config\.d/' "$sshd_config"; then
-        use_dropin=true
-    fi
-
-    local conf_file="" old_content="" new_content="" existed_conf=false changed_conf=false
+    local old_content="" new_content="" existed_conf=false changed_conf=false
 
     if [[ "$use_dropin" == true ]]; then
-        conf_file="$dropin_file"
         if [[ ! -d "$conf_dir" ]]; then
             mkdir -p "$conf_dir"
             echo "✅ Создан каталог $conf_dir"
@@ -400,19 +638,41 @@ main() {
         fi
     fi
 
+    if [[ "$use_dropin" == true && "$legacy_dropin_file" != "$conf_file" && -f "$legacy_dropin_file" ]]; then
+        rm -f "$legacy_dropin_file"
+        echo "ℹ️ Удалён устаревший drop-in: $legacy_dropin_file"
+    fi
+
     # ==========================================
     # 3.1. Служба SSH: автозапуск и применение конфигурации
     # ==========================================
     if [[ "$is_termux" == true ]]; then
-        if [[ "$changed_conf" == true ]]; then
-            local sshd_pid=""
-            sshd_pid="$(pgrep -o -x sshd 2>/dev/null || true)"
-            if [[ -n "$sshd_pid" ]]; then
-                kill -HUP "$sshd_pid" 2>/dev/null || true
-                echo "✅ sshd перечитал конфигурацию."
+        setup_termux_autostart "$sys_prefix" "$target_home"
+        if termux_sshd_running "$sys_prefix"; then
+            if [[ "$changed_conf" == true ]]; then
+                local sshd_pid=""
+                if [[ -f "$sys_prefix/var/run/sshd.pid" ]]; then
+                    sshd_pid="$(cat "$sys_prefix/var/run/sshd.pid" 2>/dev/null || true)"
+                fi
+                if [[ ! "$sshd_pid" =~ ^[0-9]+$ ]] && command -v pgrep >/dev/null 2>&1; then
+                    sshd_pid="$(pgrep -o -x sshd 2>/dev/null || true)"
+                fi
+                if [[ -n "$sshd_pid" ]] && kill -HUP "$sshd_pid" 2>/dev/null; then
+                    echo "✅ sshd перечитал конфигурацию."
+                elif [[ "$termux_start_mode" == "services" ]] && command -v sv >/dev/null 2>&1; then
+                    if SVDIR="$sys_prefix/var/service" sv restart sshd >/dev/null 2>&1; then
+                        echo "✅ sshd перезапущен через termux-services."
+                    else
+                        echo "⚠️ Не удалось перезапустить sshd через termux-services." >&2
+                    fi
+                else
+                    echo "⚠️ Не удалось перечитать конфигурацию sshd (SIGHUP)." >&2
+                fi
             else
-                echo "ℹ️ Запустите SSH в Termux: sshd"
+                echo "ℹ️ sshd уже запущен."
             fi
+        else
+            start_termux_sshd "$sys_prefix" "$termux_start_mode" || true
         fi
     elif command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         local ssh_unit=""
@@ -484,7 +744,7 @@ main() {
     # ==========================================
     if [[ "$is_termux" == false ]]; then
         local ssh_port
-        ssh_port="$(detect_sshd_port "$sshd_config")"
+        ssh_port="$(detect_sshd_port "$sshd_config" "$conf_dir")"
         ensure_ssh_firewall "$ssh_port"
     fi
 }

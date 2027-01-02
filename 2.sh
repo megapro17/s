@@ -18,7 +18,7 @@ elif command -v wget >/dev/null 2>&1; then
         exit 1
     }
 elif command -v uclient-fetch >/dev/null 2>&1; then
-    keys=$(uclient-fetch -q -O - "$keys_url") || {
+    keys=$(uclient-fetch -q -T 30 -O - "$keys_url") || {
         echo "Failed to download keys" >&2
         exit 1
     }
@@ -41,7 +41,7 @@ ensure_mode() {
     path=$1
     want=$2
     [ -e "$path" ] || return 0
-    mode=$(stat -c '%a' "$path" 2>/dev/null || true)
+    mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null || true)
     if [ -n "$mode" ] && [ "$mode" != "$want" ]; then
         chmod "$want" "$path"
     fi

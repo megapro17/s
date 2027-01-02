@@ -187,7 +187,7 @@ try {
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )
 
-    if ($isAdminMember -and -not $isElevated) {
+    if (-not $isElevated) {
         throw 'Run this script from an elevated PowerShell (Administrator).'
     }
 
@@ -213,7 +213,9 @@ try {
     # Default Win32-OpenSSH sshd_config reads this file for Administrators group members.
     if ($isAdminMember) {
         $adminKeys = Join-Path $sshProgramData 'administrators_authorized_keys'
-        Update-KeysFile $adminKeys
+        if (-not (Test-Path -LiteralPath $adminKeys)) {
+            [IO.File]::WriteAllText($adminKeys, '', (New-Object System.Text.UTF8Encoding($false)))
+        }
 
         $adminSids = @('S-1-5-18', 'S-1-5-32-544')
         if (Test-KeysAcl -Path $adminKeys -GrantSids $adminSids -OwnerSid 'S-1-5-32-544') {
@@ -225,6 +227,7 @@ try {
             Set-KeysAcl -Path $adminKeys -GrantSids $adminSids -Owner $adminsAccount
             Write-Host "Fixed ACL: $adminKeys"
         }
+        Update-KeysFile $adminKeys
     }
 
     $userSshDir = Join-Path $env:USERPROFILE '.ssh'
@@ -232,7 +235,9 @@ try {
         New-Item -ItemType Directory -Path $userSshDir -Force | Out-Null
     }
     $userKeys = Join-Path $userSshDir 'authorized_keys'
-    Update-KeysFile $userKeys
+    if (-not (Test-Path -LiteralPath $userKeys)) {
+        [IO.File]::WriteAllText($userKeys, '', (New-Object System.Text.UTF8Encoding($false)))
+    }
     $userSids = @($meSid, 'S-1-5-18')
     if (Test-KeysAcl -Path $userKeys -GrantSids $userSids -OwnerSid '') {
         Write-Host "ACL up to date: $userKeys"
@@ -240,6 +245,7 @@ try {
         Set-KeysAcl -Path $userKeys -GrantSids $userSids -Owner ''
         Write-Host "Fixed ACL: $userKeys"
     }
+    Update-KeysFile $userKeys
 
     $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if ($service -and $service.StartType -ne 'Automatic') {
@@ -267,7 +273,7 @@ try {
     }
 
     $configCandidates = New-Object System.Collections.Generic.List[string]
-    $configCandidates.Add((Join-Path $sshProgramData 'sshd_config'))
+    # Если служба запускает sshd с явным -f, именно этот конфиг редактируем первым.
     if ($svcInfo -and $svcInfo.PathName) {
         if ($svcInfo.PathName -match '-f\s+"([^"]+)"') { $configCandidates.Add($Matches[1]) }
         elseif ($svcInfo.PathName -match '-f\s+(\S+)') { $configCandidates.Add($Matches[1]) }
@@ -276,6 +282,7 @@ try {
         $exeDir = Split-Path -Parent $sshdExe
         if ($exeDir) { $configCandidates.Add((Join-Path $exeDir 'sshd_config')) }
     }
+    $configCandidates.Add((Join-Path $sshProgramData 'sshd_config'))
     $configCandidates.Add((Join-Path $env:ProgramFiles 'OpenSSH\sshd_config'))
     if ($env:ProgramW6432) {
         $configCandidates.Add((Join-Path $env:ProgramW6432 'OpenSSH\sshd_config'))
@@ -301,22 +308,99 @@ try {
         # OpenSSH uses the first value of each keyword, so replace all active copies
         # globally and prepend one canonical key-only block.
         $managedPattern = '^\s*(PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|AuthenticationMethods)\b'
+        $oldText = [IO.File]::ReadAllText($sshdConfig)
+
+        if ($oldText -eq '') { $eol = "`r`n" }
+        elseif ($oldText -match "`r`n") { $eol = "`r`n" }
+        else { $eol = "`n" }
+
+        $oldLines = @($oldText -split "`r?`n")
+        $sftpSubsystemLine = $null
+        $sftpInMatch = $false
+        foreach ($line in $oldLines) {
+            if ($line -match '^\s*Match\b') { $sftpInMatch = $true }
+            if (-not $sftpInMatch -and $line -match '^\s*Subsystem\s+sftp(?:\s|$)') {
+                $sftpSubsystemLine = $line.Trim()
+                break
+            }
+        }
+
+        $sftpCmdValid = $false
+        if ($sftpSubsystemLine) {
+            $sftpCmd = ($sftpSubsystemLine -replace '^\s*Subsystem\s+sftp\s*', '').Trim()
+            if ($sftpCmd -match '^"([^"]+)"') { $sftpCmdToken = $Matches[1] }
+            else { $sftpCmdToken = @($sftpCmd -split '\s+')[0] }
+
+            if ($sftpCmdToken -eq 'internal-sftp') {
+                $sftpCmdValid = $true
+            } elseif ($sftpCmdToken -match '^[A-Za-z]:\\|^\\\\') {
+                $sftpCmdValid = Test-Path -LiteralPath $sftpCmdToken -PathType Leaf
+            } else {
+                $sftpSearchDirs = @()
+                if ($sshdExe) {
+                    $sshdDir = Split-Path -Parent $sshdExe
+                    if ($sshdDir) { $sftpSearchDirs += $sshdDir }
+                }
+                $sftpSearchDirs += @(
+                    (Join-Path $env:SystemRoot 'System32\OpenSSH'),
+                    (Join-Path $env:ProgramFiles 'OpenSSH')
+                )
+                if ($env:ProgramW6432) { $sftpSearchDirs += (Join-Path $env:ProgramW6432 'OpenSSH') }
+                foreach ($dir in $sftpSearchDirs) {
+                    if ($dir -and (Test-Path -LiteralPath (Join-Path $dir $sftpCmdToken) -PathType Leaf)) {
+                        $sftpCmdValid = $true
+                        break
+                    }
+                }
+            }
+            if (-not $sftpCmdValid) {
+                Write-Warning "Existing Subsystem sftp points to a missing executable: $sftpSubsystemLine"
+            }
+        }
+
+        $sftpExe = $null
+        $sftpExeCandidates = @()
+        if ($sshdExe) {
+            $sshdDir = Split-Path -Parent $sshdExe
+            if ($sshdDir) { $sftpExeCandidates += (Join-Path $sshdDir 'sftp-server.exe') }
+        }
+        $sftpExeCandidates += (Join-Path $env:SystemRoot 'System32\OpenSSH\sftp-server.exe')
+        $sftpExeCandidates += (Join-Path $env:ProgramFiles 'OpenSSH\sftp-server.exe')
+        if ($env:ProgramW6432) { $sftpExeCandidates += (Join-Path $env:ProgramW6432 'OpenSSH\sftp-server.exe') }
+        foreach ($candidate in $sftpExeCandidates) {
+            if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $sftpExe = $candidate
+                break
+            }
+        }
+
         $desired = @(
             'PubkeyAuthentication yes',
             'PasswordAuthentication no',
             'KbdInteractiveAuthentication no',
             'AuthenticationMethods publickey'
         )
+        $needsSftp = (-not $sftpSubsystemLine) -or (-not $sftpCmdValid)
+        if ($needsSftp) {
+            if ($sftpExe) {
+                $desired += 'Subsystem sftp sftp-server.exe'
+            } else {
+                Write-Warning 'sftp-server.exe not found; enabling Subsystem sftp internal-sftp.'
+                $desired += 'Subsystem sftp internal-sftp'
+            }
+        }
 
-        $oldText = [IO.File]::ReadAllText($sshdConfig)
         $kept = New-Object System.Collections.Generic.List[string]
-        foreach ($line in ($oldText -split "`r?`n")) {
+        $sawMatch = $false
+        foreach ($line in $oldLines) {
+            if ($line -match '^\s*Match\b') { $sawMatch = $true }
             if ($line -match $managedPattern) { continue }
+            if ($needsSftp -and -not $sawMatch -and $line -match '^\s*Subsystem\s+sftp(?:\s|$)') { continue }
             $kept.Add($line)
         }
         $newLines = @($desired) + $kept.ToArray()
-        $newText = $newLines -join "`r`n"
-        if (-not $newText.EndsWith("`r`n")) { $newText += "`r`n" }
+        $newText = $newLines -join $eol
+        if (-not $newText.EndsWith($eol)) { $newText += $eol }
 
         $configChanged = $false
         if ($newText -cne $oldText) {
